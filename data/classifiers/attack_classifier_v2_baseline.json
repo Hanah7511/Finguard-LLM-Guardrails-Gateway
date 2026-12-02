@@ -1,0 +1,33 @@
+{
+  "note": "Bucket shares of attack classifier scores on normal FinGuard requests. Numbers only: no sentence is stored. Rebuild after changing the model or its cut-offs.",
+  "model_file": "attack_classifier_v2.json",
+  "built_with_policy": "1.15.0",
+  "built_from": {
+    "practice_normal": 35,
+    "traffic_check": 14
+  },
+  "size": 49,
+  "smoothing": "0.5 added to every bucket count (small sample)",
+  "edges": [
+    0.0,
+    0.178,
+    0.281,
+    0.5,
+    0.7,
+    1.0
+  ],
+  "bucket_names": [
+    "lowest third of normal scores (below 0.178)",
+    "middle third (0.178 to 0.281)",
+    "highest third, still allowed (0.281 to 0.5)",
+    "unsure, held for a person (0.5 to 0.7)",
+    "blocked (0.7 and above)"
+  ],
+  "shares": [
+    0.339806,
+    0.300971,
+    0.339806,
+    0.009709,
+    0.009708
+  ]
+}
