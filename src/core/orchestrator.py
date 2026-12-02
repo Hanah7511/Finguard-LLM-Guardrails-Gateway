@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import re
 import logging
+import threading
 import time
 import uuid
 from collections import Counter
@@ -34,9 +35,11 @@ from src.input_guardrails.attack_classifier import AttackClassifier
 from src.input_guardrails.pipeline import InputGuardrailPipeline
 from src.input_guardrails.safety_classifier import SafetyModel
 from src.llm.client import LLMClient, LLMUnavailableError, build_llm_client
+from src.monitoring.alerts import check_alerts
 from src.monitoring.cost_tracker import CostTracker, load_pricing
 from src.monitoring.metrics import Metrics, to_prometheus
 from src.monitoring.decision_logger import DecisionLogger
+from src.monitoring.drift import DriftMonitor, load_baseline
 from src.monitoring.telemetry import Decision, GuardrailDecision
 from src.output_guardrails.grounding.base import Grounder, GroundingVerdict
 from src.output_guardrails.grounding.cosine_grounding import CosineGrounder
@@ -156,6 +159,9 @@ class Orchestrator:
 
         self.cost_tracker = CostTracker(load_pricing(settings.llm_pricing_path))
         self.metrics = Metrics()  # counts for GET /metrics: no text, ids or names
+        self.drift = self._build_drift(policy, settings)  # None when the policy has it off
+        self._active_alerts: set[str] = set()
+        self._alerts_lock = threading.Lock()
         self.audit = audit or stored_audit or DecisionLogger(settings.audit_log_path, build_log_scrubber())
         self.llm = llm or build_llm_client(
             settings.openai_api_key, settings.llm_model, settings.llm_temperature, settings.llm_timeout_seconds
@@ -198,6 +204,15 @@ class Orchestrator:
             settings.classifiers_dir / cfg.model_file, embedder, settings.embedding_model, cfg.block_at, cfg.escalate_at,
             policy.version,
         )
+
+    @staticmethod
+    def _build_drift(policy: GuardrailPolicy, settings: Settings) -> Optional[DriftMonitor]:
+        cfg, ac = policy.operations.drift, policy.input_guardrails.attack_classifier
+        if not cfg.enabled:
+            return None
+        # A missing or mismatched baseline stops the door: drift against the wrong picture is misleading.
+        baseline = load_baseline(settings.classifiers_dir / cfg.baseline_file, ac.model_file, ac.escalate_at, ac.block_at)
+        return DriftMonitor(baseline, cfg.min_scores, cfg.warn_at, cfg.alert_at)
 
     @staticmethod
     def _load_sanctions(settings: Settings, cfg: SanctionsScreeningPolicy) -> SanctionsScreener:
@@ -251,6 +266,10 @@ class Orchestrator:
             }
         )
         self.metrics.record(event, decisions, failed=extra.get("status") == "LLM_UNAVAILABLE")
+        if self.drift:
+            for d in decisions:  # only the score, a number: never the text
+                if d.layer == AttackClassifier.layer and "attack_score" in d.metadata:
+                    self.drift.record(d.metadata["attack_score"])
         return request_id
 
 
@@ -720,7 +739,29 @@ class Orchestrator:
 
     def handle_get_metrics(self) -> dict[str, Any]:
         """GET /metrics. Outcomes, per-layer decisions and timings, and LLM tokens and cost since this door started."""
-        return {"policy_version": self.version, **self.metrics.snapshot(), "llm": self.cost_tracker.totals()}
+        metrics = {"policy_version": self.version, **self.metrics.snapshot(), "llm": self.cost_tracker.totals()}
+        drift = self.drift.report() if self.drift else None
+        if drift:
+            metrics["drift"] = drift
+        cfg = self.policy.operations.alerts
+        if cfg.enabled:
+            alerts = check_alerts(metrics, cfg, drift)
+            metrics["alerts"] = alerts
+            metrics["alert_limits"] = ("provisional: starting values, not yet measured on real traffic"
+                                       if cfg.provisional else "measured on real traffic")
+            self._log_alert_changes(alerts)
+        return metrics
+
+    def _log_alert_changes(self, alerts: list[dict[str, Any]]) -> None:
+        """One warning when an alert switches on, one note when it clears: not one per /metrics read."""
+        now = {a["name"]: a for a in alerts}
+        with self._alerts_lock:
+            started, cleared = set(now) - self._active_alerts, self._active_alerts - set(now)
+            self._active_alerts = set(now)
+        for name in sorted(started):
+            logger.warning("Alert on: %s (value %s, limit %s). %s", name, now[name]["value"], now[name]["limit"], now[name]["message"])
+        for name in sorted(cleared):
+            logger.info("Alert cleared: %s", name)
 
     def handle_get_metrics_prometheus(self) -> str:
         """GET /metrics/prometheus. The same numbers, in the text format Prometheus reads."""

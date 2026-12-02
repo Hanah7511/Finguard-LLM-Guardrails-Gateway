@@ -15,6 +15,7 @@ Usage:  python scripts/fake_agent.py                 all 12 sample alerts
         python scripts/fake_agent.py ALT-2026-011    one alert
         python scripts/fake_agent.py --rogue         agents also misbehave on purpose
         python scripts/fake_agent.py --verbose       also print every audit record
+        python scripts/fake_agent.py --metrics       also print what /metrics measured on this run
 """
 from __future__ import annotations
 
@@ -214,22 +215,40 @@ async def run(alerts: list[dict[str, Any]], server, rogue: bool = False) -> list
         return [await investigate(a, call, rogue) for a in alerts]
 
 
-def build_server(grounder=None):
+def build_server(grounder=None, orchestrator=None):
     """FinGuard with the fictional sanctions list, this run's agent keys and no audit file.
     Tests pass a fake grounder."""
+    from src.mcp_server.server import create_server
+
+    return create_server(orchestrator or build_orchestrator(grounder))
+
+
+def build_orchestrator(grounder=None):
     from src.config.policy_loader import get_policy
     from src.config.settings import get_settings
     from src.core.orchestrator import Orchestrator
     from src.core.sanctions_screener import SanctionsScreener
-    from src.mcp_server.server import create_server
     from src.monitoring.decision_logger import DecisionLogger
 
     settings = get_settings().model_copy(update={"openai_api_key": None})
     policy = get_policy()
     test_list = SanctionsScreener.from_policy(settings.sanctions_test_list_path, policy.sanctions_screening, "test")
-    return create_server(Orchestrator(
+    return Orchestrator(
         policy, settings, sanctions=test_list, grounder=grounder, audit=DecisionLogger(None), agent_keys=KEYS,
-    ))
+    )
+
+
+def print_metrics(orch) -> None:
+    """A rough calibration: what this SIMULATED run measured. Real limits need real traffic (finintel)."""
+    m = orch.handle_get_metrics()
+    r = m["requests"]
+    print(f"\nMeasured on this simulated run ({r['total']} requests; not real traffic):")
+    print(f"  held for a person: {r['held_for_review']} of {r['total']} (held rate {r['held_rate']})")
+    for handler, t in m["request_time_ms"].items():
+        print(f"  {handler:<20} {t['count']:>3} requests | p50 {t['p50_ms']} ms | p95 {t['p95_ms']} ms")
+    if "alerts" in m:
+        names = [a["name"] for a in m["alerts"]] or "none"
+        print(f"  alerts under policy {m['policy_version']} ({m['alert_limits']}): {names}")
 
 
 def main() -> int:
@@ -245,13 +264,16 @@ def main() -> int:
     if wanted:
         alerts = [a for a in alerts if a["alert_id"] in wanted]
 
-    results = anyio.run(run, alerts, build_server(), rogue)
+    orch = build_orchestrator()
+    results = anyio.run(run, alerts, build_server(orchestrator=orch), rogue)
     for inv in results:
         print(f"{inv.alert_id}  ->  {inv.outcome}")
         print("\n".join(inv.steps))
     print("\nOutcomes:", dict(Counter(inv.outcome for inv in results)))
     print("Tool calls refused by FinGuard:", sum(inv.refused for inv in results))
     print("CTRs to file (even if the case is closed):", [inv.alert_id for inv in results if inv.ctr_required])
+    if "--metrics" in sys.argv:
+        print_metrics(orch)
     return 0
 
 

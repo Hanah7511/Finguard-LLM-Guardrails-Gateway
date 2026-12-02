@@ -30,7 +30,7 @@
 
 **Honest limits.** More than half of the attacks on the exam still get through, and held requests have no review queue yet. The attack check reads English only. The test sets are small, so each result is uncertain by several points. FinGuard runs on a laptop and in Docker. It is not deployed in production.
 
-**Try it without an LLM key.** After [installing](#1-clone--install), `python scripts/fake_agent.py` runs the 12 sample alerts through the MCP tools, and `python -m pytest test` runs 340 tests. The first run downloads the models. Full numbers and how they were measured: [Metrics & Evaluation](#metrics--evaluation).
+**Try it without an LLM key.** After [installing](#1-clone--install), `python scripts/fake_agent.py` runs the 12 sample alerts through the MCP tools, and `python -m pytest test` runs 355 tests. The first run downloads the models. Full numbers and how they were measured: [Metrics & Evaluation](#metrics--evaluation).
 
 ---
 
@@ -117,7 +117,7 @@ Two-layer pipeline: fast regex pattern matching (Layer 1) + optional Llama Guard
 PII (bank and card numbers, IBANs, SSNs, emails) masked before it reaches the LLM, and scrubbed again from all audit logs. Consent flag enforced per request.
 
 ### Layer 6 — Compliance Guardrails
-NLI grounding against official law texts (US BSA regulations; FATF Recommendations, UAE Federal Decree-Law No. 10 of 2025 and CBUAE guidance kept locally, see [Data Sources](#data-sources--regulatory-basis)). Sanctions screening against the UN, UAE Local Terrorist List and OFAC SDN lists, with FATF black- and grey-list country risk. Versioned YAML policies with `approved_by` and `change_reason`. Append-only, PII-scrubbed audit trail (JSONL today, PostgreSQL planned) with policy version on every decision record.
+NLI grounding against official law texts (US BSA regulations; FATF Recommendations, UAE Federal Decree-Law No. 10 of 2025 and CBUAE guidance kept locally, see [Data Sources](#data-sources--regulatory-basis)). Sanctions screening against the UN, UAE Local Terrorist List and OFAC SDN lists, with FATF black- and grey-list country risk. Versioned YAML policies with `approved_by` and `change_reason`. Append-only, PII-scrubbed audit trail (PostgreSQL, with JSONL for local runs) with policy version on every decision record.
 
 ---
 
@@ -233,7 +233,8 @@ finguard-llm-guardrails-gateway/
 │   │       ├── v1.11.0_guardrail_policy.yaml
 │   │       ├── v1.12.0_guardrail_policy.yaml
 │   │       ├── v1.13.0_guardrail_policy.yaml
-│   │       ├── v1.14.0_guardrail_policy.yaml  # active
+│   │       ├── v1.14.0_guardrail_policy.yaml
+│   │       ├── v1.15.0_guardrail_policy.yaml  # active
 │   │       └── CHANGELOG.md
 │   ├── core/
 │   │   ├── orchestrator.py          # THE BRAIN — one handle_* per job
@@ -301,7 +302,7 @@ finguard-llm-guardrails-gateway/
 │   ├── law_store/                   # official law texts, split by section
 │   ├── sanctions/                   # sanctions lists (fictional test list committed)
 │   ├── sample_alerts/               # fictional alerts: the upstream-engine contract
-│   ├── classifiers/                 # the trained attack classifier, saved as JSON weights
+│   ├── classifiers/                 # the trained attack classifier (JSON weights) and its drift baseline (numbers only)
 │   ├── llm_pricing.json             # AI model prices per 1M tokens, with the date they were checked
 │   └── training/                    # hand-written fictional AML examples for training it
 ├── scripts/
@@ -396,7 +397,7 @@ AGENT_KEY_COMPLIANCE=cmp-secret-...
 AGENT_KEY_SUMMARIZATION=sum-secret-...
 
 # Active policy version
-ACTIVE_POLICY_VERSION=1.14.0
+ACTIVE_POLICY_VERSION=1.15.0
 ```
 
 ### 3. Run FastAPI (standalone)
@@ -427,6 +428,7 @@ python -m pytest test -v
 # A scripted agent runs all 12 sample alerts through the MCP tools (real NLI model)
 python scripts/fake_agent.py
 python scripts/fake_agent.py --rogue ALT-2026-001   # agents misbehave on purpose
+python scripts/fake_agent.py --metrics              # also show held rate and timings measured on this run
 ```
 
 The fake agent plays finintel's investigation, compliance and summarization agents and obeys FinGuard's answers: 6 reports ready for review, 5 alerts closed as low risk, 1 sanctions hit escalated (ALT-2026-011: low risk, but a confirmed match, so parties are screened at every risk level). In `--rogue` mode FinGuard refuses the out-of-role tool call and holds the report with a false legal claim.
@@ -588,7 +590,7 @@ Two more checks (`evals/check_generalisation.py`):
 **In active development.** Part of the Financial Risk Intelligence Platform portfolio.
 
 - [x] Architecture + design (dual-door, 6 guardrail layers, 8 MCP tools)
-- [x] Versioned YAML policy engine (v1.0.0 – v1.13.0, v1.14.0 active)
+- [x] Versioned YAML policy engine (v1.0.0 – v1.14.0, v1.15.0 active)
 - [x] Guardrail modules for all 6 layers (input, tool-call, output, safety, privacy, compliance)
 - [x] Security model designed (5 properties) — implementation in progress
 - [x] `orchestrator.py` — single brain for both doors (one `handle_*` per job; risk score = higher of FinGuard and upstream engine score)
@@ -618,11 +620,12 @@ Two more checks (`evals/check_generalisation.py`):
 - [x] `/metrics/prometheus`: the same numbers in the format monitoring tools read (Prometheus), so a dashboard such as Grafana could show them. Times are in seconds; p50 / p95 cover this door's recent requests only
 - [x] How long each whole request takes, and how long the AI model takes to answer (p50 / p95 for both). Refused and failed requests are timed too, since they are part of the real wait
 - [x] AI model prices in `data/llm_pricing.json`, with a `checked_on` date (empty until someone checks them against the provider's price page). A call to a model with no price is counted (`unpriced_calls`), and `cost_is_complete` turns false, so an unknown model never looks free
+- [x] Warnings in `/metrics` (policy v1.15.0): too many or too few requests held for a person, requests too slow, or an AI call with no price. No rate warnings before 50 requests. The limits are marked **provisional**: starting values, to be set again from real traffic once finintel runs. A warning is only seen when someone (or Prometheus) reads `/metrics`
+- [x] Drift check (policy v1.15.0): compares the attack checker's recent scores with a baseline, using the population stability index (PSI), and explains the result in plain words with what to do. The baseline is small (49 normal sentences from the practice set and sample alerts, never the exam), so it is a rough signal; `python scripts/build_drift_baseline.py` rebuilds it
 
 **Planned next: monitoring and cost (not built yet)**
 
-- [ ] Warnings when something looks wrong: too many requests held, checks too slow, or spending too high
-- [ ] A warning when the attack checker starts scoring requests differently from before (drift, measured with the population stability index)
+- [ ] A warning when AI spending nears the daily limit (with the daily limit below)
 - [ ] A daily spending limit for the AI model. Once it is reached, `/chat` sends questions to a person instead
 - [ ] A limit on how long AI answers can be, and reuse of an approved answer when the same question (with personal data hidden) is asked again
 - [ ] When FinGuard uses its PostgreSQL database, `/metrics` counts from the audit log, so the numbers include both doors and survive a restart

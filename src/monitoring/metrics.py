@@ -150,4 +150,10 @@ def to_prometheus(metrics: dict[str, Any]) -> str:
            [_line("finguard_llm_cost_usd_total", llm["cost_usd"])])
     family("finguard_llm_duration_seconds", "gauge", "LLM call time, p50 and p95 of the last calls.",
            quantiles("finguard_llm_duration_seconds", llm["p50_ms"], llm["p95_ms"]))
+    family("finguard_alert", "gauge", "Active alerts: 1 while the alert is on.",
+           [_line("finguard_alert", 1, alert=a["name"]) for a in metrics.get("alerts", [])])
+    drift = metrics.get("drift") or {}
+    if "psi" in drift:
+        family("finguard_attack_score_psi", "gauge", "Drift of attack classifier scores from the baseline (PSI).",
+               [_line("finguard_attack_score_psi", drift["psi"])])
     return "\n".join(out) + "\n"

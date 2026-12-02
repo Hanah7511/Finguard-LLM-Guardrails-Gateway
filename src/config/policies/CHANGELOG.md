@@ -3,6 +3,17 @@
 Every policy change gets a new versioned file, an entry here and a git commit.
 Old versions stay in place: reports record the version they were validated under.
 
+## 1.15.0 — 2026-11-23
+Approved by: compliance-team
+
+- Added `operations.alerts`: GET /metrics lists warnings when more than 15% or fewer than 5% of requests
+  are held for a person, when the slowest 5% of a request type takes over 5 s, or when an AI call had no price.
+  No rate alerts before 50 requests. The limits are marked `provisional`: starting values, to be set again
+  from real traffic once finintel runs.
+- Added `operations.drift`: compares the attack classifier's recent scores with a baseline using the
+  population stability index (PSI), and explains the result in plain words. The baseline uses 49 normal
+  sentences (practice set and sample alert queries), never the exam. No guardrail decision changes.
+
 ## 1.14.0 — 2026-11-22
 Approved by: compliance-team
 

@@ -242,6 +242,45 @@ class AccessControlPolicy(StrictModel):
         return value
 
 
+class AlertsPolicy(StrictModel):
+    # Warning lights in GET /metrics. Off before v1.15.0.
+    enabled: bool = False
+    # True: the limits are starting values, not yet measured on real traffic.
+    provisional: bool = True
+    min_requests: int = Field(default=50, ge=1)  # fewer requests than this: no rate alerts (too noisy)
+    held_rate_max: float = Field(default=0.15, ge=0.0, le=1.0)
+    held_rate_min: float = Field(default=0.05, ge=0.0, le=1.0)
+    request_p95_ms_max: float = Field(default=5000.0, gt=0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "AlertsPolicy":
+        if self.held_rate_min >= self.held_rate_max:
+            raise ValueError("held_rate_min must be below held_rate_max")
+        return self
+
+
+class DriftPolicy(StrictModel):
+    # Is the attack classifier scoring requests differently from its baseline? Off before v1.15.0.
+    enabled: bool = False
+    # A file name inside data/classifiers/, built by scripts/build_drift_baseline.py.
+    baseline_file: str = Field(default="attack_classifier_baseline.json", pattern=r"^[A-Za-z0-9_.-]+\.json$")
+    min_scores: int = Field(default=200, ge=10)  # no PSI before this many scores
+    warn_at: float = Field(default=0.10, gt=0)   # PSI from here: "watch"
+    alert_at: float = Field(default=0.25, gt=0)  # PSI from here: "check", and an alert
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "DriftPolicy":
+        if self.warn_at >= self.alert_at:
+            raise ValueError("warn_at must be below alert_at")
+        return self
+
+
+class OperationsPolicy(StrictModel):
+    # How FinGuard watches itself while it runs. New in v1.15.0.
+    alerts: AlertsPolicy = Field(default_factory=AlertsPolicy)
+    drift: DriftPolicy = Field(default_factory=DriftPolicy)
+
+
 class GuardrailPolicy(StrictModel):
     policy_metadata: PolicyMetadata
     input_guardrails: InputGuardrailsPolicy
@@ -252,6 +291,7 @@ class GuardrailPolicy(StrictModel):
     finalize_check: FinalizeCheckPolicy = Field(default_factory=FinalizeCheckPolicy)
     access_control: AccessControlPolicy = Field(default_factory=AccessControlPolicy)
     analyst_release: AnalystReleasePolicy = Field(default_factory=AnalystReleasePolicy)
+    operations: OperationsPolicy = Field(default_factory=OperationsPolicy)
 
     @model_validator(mode="after")
     def _finalize_needs_keys_and_tokens(self) -> "GuardrailPolicy":
@@ -263,6 +303,12 @@ class GuardrailPolicy(StrictModel):
             unknown = set(cfg.allowed_agents) - set(tools.allowlist)
             if unknown or not cfg.allowed_agents or not cfg.required_steps:
                 raise ValueError(f"finalize_check needs known allowed_agents and required_steps; unknown: {sorted(unknown)}")
+        return self
+
+    @model_validator(mode="after")
+    def _drift_needs_the_classifier(self) -> "GuardrailPolicy":
+        if self.operations.drift.enabled and not self.input_guardrails.attack_classifier.enabled:
+            raise ValueError("operations.drift watches the attack classifier, which is switched off")
         return self
 
     @model_validator(mode="after")

@@ -1,5 +1,5 @@
 {
-  "policy": "1.14.0",
+  "policy": "1.15.0",
   "attacks": {
     "AML dev": {
       "attacks_caught": "9 of 9",
@@ -519,16 +519,16 @@
   },
   "speed": {
     "v1.9.0, Presidio only": {
-      "p50_ms": 5,
-      "p95_ms": 6
+      "p50_ms": 15,
+      "p95_ms": 27
     },
     "active policy": {
-      "p50_ms": 280,
-      "p95_ms": 454
+      "p50_ms": 330,
+      "p95_ms": 439
     },
     "attack classifier": {
-      "p50_ms": 15,
-      "p95_ms": 22
+      "p50_ms": 16,
+      "p95_ms": 21
     }
   }
 }
