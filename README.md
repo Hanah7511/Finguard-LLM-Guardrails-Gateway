@@ -202,6 +202,8 @@ End-to-end flow when FinGuard is used by `finintel_sentinel_ai` (LangGraph multi
 
 ## Security Model
 
+See [SECURITY.md](SECURITY.md) for how FinGuard maps to the OWASP Top 10 for LLM Applications, and what it does not cover.
+
 Five properties enforced by construction — not by agent cooperation:
 
 | Fix | Property |
