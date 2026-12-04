@@ -152,6 +152,15 @@ def to_prometheus(metrics: dict[str, Any]) -> str:
            quantiles("finguard_llm_duration_seconds", llm["p50_ms"], llm["p95_ms"]))
     family("finguard_alert", "gauge", "Active alerts: 1 while the alert is on.",
            [_line("finguard_alert", 1, alert=a["name"]) for a in metrics.get("alerts", [])])
+    queue = metrics.get("review_queue") or {}
+    family("finguard_review_queue_open", "gauge", "Held requests waiting for a person.",
+           [_line("finguard_review_queue_open", queue["open"])] if queue else [])
+    family("finguard_review_queue_oldest_seconds", "gauge", "How long the oldest open held request has waited.",
+           [_line("finguard_review_queue_oldest_seconds", queue["oldest_open_seconds"])]
+           if queue.get("oldest_open_seconds") is not None else [])
+    family("finguard_review_decisions", "gauge", "Held requests decided by a person, by answer.",
+           [_line("finguard_review_decisions", queue[k], decision=d) for k, d in (("approved", "approve"), ("rejected", "reject"))]
+           if queue else [])
     drift = metrics.get("drift") or {}
     if "psi" in drift:
         family("finguard_attack_score_psi", "gauge", "Drift of attack classifier scores from the baseline (PSI).",

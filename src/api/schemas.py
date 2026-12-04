@@ -5,7 +5,7 @@ Unknown fields are ignored, so an upstream engine can post a whole alert as it i
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -46,6 +46,12 @@ class ReleaseRequest(BaseModel):
     # The exact masked report Tool 8 approved.
     report_text: str = Field(min_length=1, max_length=100000, examples=["Deposit from IBAN [IBAN_CODE_1]."])
 
+
+
+class ReviewDecisionRequest(BaseModel):
+    # approve: the hold was not needed. reject: the hold was right. Either way it is final.
+    decision: Literal["approve", "reject"]
+    note: Optional[str] = Field(default=None, max_length=5000, examples=["Normal analyst question, not an attack."])
 
 class SanctionsScreenRequest(CaseRequest):
     entity_name: str = Field(min_length=1, max_length=300, examples=["Viktor Sampleov"])

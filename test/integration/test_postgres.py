@@ -25,7 +25,10 @@ from src.core.orchestrator import Orchestrator
 from src.core.sanctions_screener import SanctionsScreener
 from src.output_guardrails.grounding.base import Grounder, GroundingResult, GroundingVerdict
 from src.storage.crypto import VaultCipher, VaultDecryptError
-from src.storage.postgres import PostgresDecisionLogger, PostgresVault, build_postgres_storage, create_storage_engine
+from src.core.review_queue import ReviewError, ReviewItem, now
+from src.storage.postgres import (
+    PostgresDecisionLogger, PostgresReviewQueue, PostgresVault, build_postgres_storage, create_storage_engine,
+)
 
 OWNER_URL = os.environ.get("TEST_OWNER_DATABASE_URL")
 APP_URL = os.environ.get("TEST_APP_DATABASE_URL")
@@ -320,11 +323,22 @@ def test_the_nul_character_cannot_stop_the_audit_log(owner, app):
     "UPDATE case_events SET event = 'changed'",
     "DELETE FROM case_events",
     "TRUNCATE case_events",
+    "UPDATE review_items SET reason = 'changed'",
+    "DELETE FROM review_items",
+    "UPDATE review_decisions SET decision = 'approve'",
+    "DELETE FROM review_decisions",
+    "TRUNCATE review_decisions",
 ])
 def test_the_owner_cannot_change_history(owner, statement):
     with owner.begin() as db:  # needs at least one row, or the row trigger has nothing to fire on
         db.execute(text("INSERT INTO audit_log (request_id, event, record) VALUES ('setup', 'test', '{}')"))
         db.execute(text("INSERT INTO case_events (case_id, event) VALUES ('setup', 'test')"))
+        item_id = f"setup-{uuid.uuid4().hex}"
+        db.execute(text(
+            "INSERT INTO review_items (item_id, event, layer, reason, priority, priority_rank) "
+            "VALUES (:id, 'test', 'test', 'test', 'LOW', 3)"
+        ), {"id": item_id})
+        db.execute(text("INSERT INTO review_decisions (item_id, decision, analyst) VALUES (:id, 'reject', 'test')"), {"id": item_id})
     with pytest.raises(DBAPIError, match="append-only"), owner.begin() as db:
         db.execute(text(statement))
 
@@ -339,6 +353,9 @@ def test_the_owner_cannot_change_history(owner, statement):
     "UPDATE pii_vault SET token = 'changed'",
     "DELETE FROM pii_vault",
     "DROP TABLE pii_vault",
+    "UPDATE review_items SET reason = 'changed'",
+    "DELETE FROM review_decisions",
+    "DROP TABLE review_decisions",
     "CREATE TABLE sneaky (id INTEGER)",
 ])
 def test_the_app_user_can_only_read_and_add(app, statement):
@@ -375,3 +392,64 @@ def test_a_failed_audit_write_fails_the_request():
     o.audit = PostgresDecisionLogger(create_storage_engine("postgresql+psycopg://x:y@127.0.0.1:1/none"))
     with pytest.raises(DBAPIError):
         o.handle_assess_risk("Review this alert", {"structuring_flag": 1}, case_id=case)
+
+
+# The review queue (policy v1.16.0). Rows can never be deleted, so each test uses new item ids.
+
+def queue_item(priority: str = "MEDIUM", minutes_ago: int = 0) -> ReviewItem:
+    from datetime import timedelta
+    return ReviewItem(
+        item_id=f"req-{uuid.uuid4().hex}", event="validate", case_id=new_case(), layer="input.attack_classifier",
+        reason="input.attack_classifier: score=0.62", priority=priority, masked_text="Wire funds to [IBAN_CODE_1]",
+        held_at=now() - timedelta(minutes=minutes_ago),
+    )
+
+
+def test_a_held_request_survives_a_restart_and_is_decided_once(app):
+    held = queue_item()
+    PostgresReviewQueue(app).add(held)
+    after_restart = PostgresReviewQueue(app)
+    assert after_restart.get(held.item_id).status == "open"
+    assert held.item_id in {i.item_id for i in after_restart.open_items(limit=500)}
+    decided = after_restart.decide(held.item_id, "reject", "primary", "real attack")
+    assert (decided.status, decided.decided_by, decided.note) == ("reject", "primary", "real attack")
+    with pytest.raises(ReviewError, match="already_decided"):
+        PostgresReviewQueue(app).decide(held.item_id, "approve", "primary")
+    assert held.item_id not in {i.item_id for i in after_restart.open_items(limit=500)}
+
+
+def test_queue_order_is_most_serious_first(app):
+    q = PostgresReviewQueue(app)
+    low, critical = queue_item("LOW"), queue_item("CRITICAL")
+    q.add(low)
+    q.add(critical)
+    order = [i.item_id for i in q.open_items(limit=500)]
+    assert order.index(critical.item_id) < order.index(low.item_id)
+
+
+def test_two_analysts_at_once_only_one_wins_in_the_database(app):
+    held = queue_item()
+    PostgresReviewQueue(app).add(held)
+    results: list[str] = []
+
+    def answer(decision: str) -> None:
+        try:
+            PostgresReviewQueue(app).decide(held.item_id, decision, "primary")
+            results.append("ok")
+        except ReviewError as exc:
+            results.append(str(exc))
+
+    threads = [threading.Thread(target=answer, args=(d,)) for d in ("approve", "reject") * 4]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count("ok") == 1 and results.count("already_decided") == 7
+
+
+def test_the_same_request_is_queued_once_in_the_database(app):
+    held = queue_item()
+    q = PostgresReviewQueue(app)
+    q.add(held)
+    q.add(held)
+    assert [i.item_id for i in q.open_items(limit=500)].count(held.item_id) == 1

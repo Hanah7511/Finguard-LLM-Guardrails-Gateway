@@ -26,6 +26,8 @@ from src.core.case_tracker import CaseTracker
 from src.core.guardrail_pipeline import GuardrailPipeline
 from src.core.ownership import OwnerResult, OwnershipChecker
 from src.core.pii_vault import NAME_TYPES, PIIVault
+from src.core.review_queue import ReviewError, ReviewItem, ReviewQueue, priority_rank
+from src.core.review_queue import now as utc_now
 from src.core.risk_assessor import RiskAssessor
 from src.core.sanctions_screener import SanctionsScreener
 from src.input_guardrails.pii.base import PIIDetector
@@ -37,7 +39,7 @@ from src.input_guardrails.safety_classifier import SafetyModel
 from src.llm.client import LLMClient, LLMUnavailableError, build_llm_client
 from src.monitoring.alerts import check_alerts
 from src.monitoring.cost_tracker import CostTracker, load_pricing
-from src.monitoring.metrics import Metrics, to_prometheus
+from src.monitoring.metrics import BLOCKING, Metrics, to_prometheus
 from src.monitoring.decision_logger import DecisionLogger
 from src.monitoring.drift import DriftMonitor, load_baseline
 from src.monitoring.telemetry import Decision, GuardrailDecision
@@ -142,7 +144,7 @@ class Orchestrator:
         self.analysts = self._build_analysts(policy, analyst_keys)
         self.output = OutputGuardrailPipeline(policy, self.grounder, self.retriever, self.pii_detector)
         i = policy.input_guardrails
-        self.vault, self.cases, stored_audit = self._build_storage(
+        self.vault, self.cases, stored_audit, self.review_queue = self._build_storage(
             settings,
             [*i.pii_entities, *(r.entity_type for r in i.custom_pii_recognizers), *(NAME_TYPES if i.party_masking else ())],
         )
@@ -180,13 +182,13 @@ class Orchestrator:
 
     @staticmethod
     def _build_storage(settings: Settings, entity_types: list[str]):
-        """(vault, case record, audit log). The audit log is None in memory mode: it stays a file."""
+        """(vault, case record, audit log, review queue). The audit log is None in memory mode: it stays a file."""
         if settings.storage_backend == "postgres":
             from src.storage.postgres import build_postgres_storage
 
             return build_postgres_storage(settings, entity_types, build_log_scrubber())
         logger.warning("STORAGE_BACKEND=memory: a restart loses tokens and case records, and the two doors share nothing.")
-        return PIIVault(entity_types), CaseTracker(), None
+        return PIIVault(entity_types), CaseTracker(), None, ReviewQueue()
 
     def load_models(self) -> None:
         """Loads the models now, when a door starts, so the first user does not wait for them."""
@@ -228,13 +230,17 @@ class Orchestrator:
 
     @staticmethod
     def _build_analysts(policy: GuardrailPolicy, analyst_keys: Optional[Mapping[str, str]]) -> Optional[AgentIdentity]:
-        """Who may release real values. Tests pass their own keys; otherwise ANALYST_KEY_* from .env."""
-        cfg = policy.analyst_release
-        if not cfg.enabled:
+        """Who may release real values or decide held requests. Tests pass their own keys;
+        otherwise ANALYST_KEY_* from .env. Each feature then checks its own list of names."""
+        names = [
+            *(policy.analyst_release.allowed_analysts if policy.analyst_release.enabled else []),
+            *(policy.review_queue.allowed_analysts if policy.review_queue.enabled else []),
+        ]
+        if not names:
             return None
         if analyst_keys is not None:
             return AgentIdentity(analyst_keys, policy.version)
-        return AgentIdentity.from_env(cfg.allowed_analysts, policy.version, key_name=analyst_key_env_name)
+        return AgentIdentity.from_env(list(dict.fromkeys(names)), policy.version, key_name=analyst_key_env_name)
 
     @staticmethod
     def _build_identity(policy: GuardrailPolicy, agent_keys: Optional[Mapping[str, str]]) -> Optional[AgentIdentity]:
@@ -253,7 +259,11 @@ class Orchestrator:
             return CosineGrounder(embedder, cfg.cosine_threshold)
         return NLIGrounder(cfg.entailment_threshold, cfg.contradiction_threshold, model_name=settings.nli_model)
 
-    def _audit(self, event: str, decisions: list[GuardrailDecision], case_id: Optional[str], **extra: Any) -> str:
+    def _audit(
+        self, event: str, decisions: list[GuardrailDecision], case_id: Optional[str],
+        held_text: Optional[str] = None, **extra: Any,
+    ) -> str:
+        # held_text is kept out of **extra on purpose: everything in extra goes into the audit log.
         request_id = new_request_id()
         self.audit.log(
             {
@@ -270,7 +280,42 @@ class Orchestrator:
             for d in decisions:  # only the score, a number: never the text
                 if d.layer == AttackClassifier.layer and "attack_score" in d.metadata:
                     self.drift.record(d.metadata["attack_score"])
+        if extra.get("status") != "LLM_UNAVAILABLE":
+            self._queue_if_held(request_id, event, decisions, case_id, held_text)
         return request_id
+
+    def _queue_if_held(
+        self, request_id: str, event: str, decisions: list[GuardrailDecision], case_id: Optional[str], text: Optional[str],
+    ) -> None:
+        """The same rule as held_for_review in /metrics: a layer held it and nothing blocked it.
+        So every request counted as held is also waiting for a person here."""
+        cfg = self.policy.review_queue
+        if not cfg.enabled:
+            return
+        found = {Decision(d.decision) for d in decisions}
+        if found & BLOCKING or Decision.ESCALATE not in found:
+            return
+        held = [d for d in decisions if Decision(d.decision) == Decision.ESCALATE]
+
+        def priority_of(d: GuardrailDecision) -> str:
+            return cfg.priority_by_layer.get(d.layer, cfg.default_priority)
+
+        top = min(held, key=lambda d: priority_rank(priority_of(d)))  # the most serious reason decides the place
+        masked = None
+        if text and cfg.store_masked_text:
+            # Inside a case, use the case's own tokens, so [PERSON_1] here is [PERSON_1] everywhere.
+            token_for = self.vault.tokenizer(case_id) if case_id else None
+            masked = self.pii_detector.mask(text, token_for).masked_text
+        self.review_queue.add(ReviewItem(
+            item_id=request_id,
+            event=event,
+            case_id=case_id,
+            layer=top.layer,
+            reason="; ".join(f"{d.layer}: {d.reasoning_trace}" for d in held),  # traces never hold names or values
+            priority=priority_of(top),
+            masked_text=masked,
+            held_at=utc_now(),
+        ))
 
 
     # ── FastAPI door ────────────────────────────────────────────────
@@ -324,6 +369,7 @@ class Orchestrator:
             "chat",
             outcome.decisions,
             case_id,
+            held_text=query,
             customer_id=customer_id,
             status=outcome.status,
             cost=CostTracker.combine(outcome.costs),
@@ -349,7 +395,7 @@ class Orchestrator:
     ) -> dict[str, Any]:
         """Input guards only, no LLM call. For apps that call their own LLM."""
         result = self.input.run(text, consent, enforce_consent=enforce_consent)
-        request_id = self._audit("validate", result.decisions, case_id, allowed=result.allowed)
+        request_id = self._audit("validate", result.decisions, case_id, held_text=text, allowed=result.allowed)
         return {
             "request_id": request_id,
             "allowed": result.allowed,
@@ -681,10 +727,12 @@ class Orchestrator:
         }
 
     def require_analyst_key_is_set(self) -> None:
-        """Called when the REST door starts: without a key no report could ever be released."""
-        cfg = self.policy.analyst_release
-        if cfg.enabled and not any(self.analysts.has_key(a) for a in cfg.allowed_analysts):
-            raise RuntimeError(f"Policy {self.version} needs a key for one of: {', '.join(cfg.allowed_analysts)} (ANALYST_KEY_<NAME>)")
+        """Called when the REST door starts: without a key no report could be released and no hold decided."""
+        for feature, cfg in (("analyst_release", self.policy.analyst_release), ("review_queue", self.policy.review_queue)):
+            if cfg.enabled and not any(self.analysts.has_key(a) for a in cfg.allowed_analysts):
+                raise RuntimeError(
+                    f"Policy {self.version} {feature} needs a key for one of: {', '.join(cfg.allowed_analysts)} (ANALYST_KEY_<NAME>)"
+                )
 
     @timed
     def handle_release(self, case_id: str, report_text: str, analyst_key: Optional[str]) -> dict[str, Any]:
@@ -695,7 +743,8 @@ class Orchestrator:
             raise AccessDenied("release_is_off")
         self.check_case_id(case_id)
         analyst = self.analysts.owner(analyst_key)
-        if analyst is None:
+        # Keys are shared with the review queue, so check this feature's own list of names too.
+        if analyst not in self.policy.analyst_release.allowed_analysts:
             refused = GuardrailDecision(
                 layer="compliance.release", decision=Decision.BLOCK,
                 reasoning_trace="invalid_analyst_key", policy_version=self.version,
@@ -730,6 +779,60 @@ class Orchestrator:
             "policy_version": self.version,
         }
 
+    # ── review queue (REST only: an agent must never decide its own held request) ──
+
+    def _review_analyst(self, analyst_key: Optional[str]) -> str:
+        """The named analyst this key belongs to, if the review queue lets them decide. Raises AccessDenied."""
+        cfg = self.policy.review_queue
+        if not cfg.enabled:
+            raise AccessDenied("review_queue_is_off")
+        analyst = self.analysts.owner(analyst_key) if self.analysts else None
+        if analyst not in cfg.allowed_analysts:
+            refused = GuardrailDecision(
+                layer="compliance.review", decision=Decision.BLOCK,
+                reasoning_trace="invalid_analyst_key", policy_version=self.version,
+            )
+            self._audit("review", [refused], None)
+            raise AccessDenied("invalid_analyst_key")
+        return analyst
+
+    @timed
+    def handle_review_list(self, analyst_key: Optional[str]) -> dict[str, Any]:
+        """GET /review-queue. Open items, most serious first, then oldest. The text is already masked."""
+        self._review_analyst(analyst_key)
+        items = self.review_queue.open_items(self.policy.review_queue.max_items_listed)
+        return {
+            "items": [i.to_dict() for i in items],
+            "stats": self.review_queue.stats(),
+            "policy_version": self.version,
+        }
+
+    @timed
+    def handle_review_decide(
+        self, item_id: str, decision: str, note: Optional[str], analyst_key: Optional[str]
+    ) -> dict[str, Any]:
+        """POST /review-queue/{item_id}/decide. One answer per item; a second one is refused.
+        Raises AccessDenied, ReviewError (not_found, already_decided) or ValueError (note_too_long)."""
+        analyst = self._review_analyst(analyst_key)
+        cfg = self.policy.review_queue
+        if note and len(note) > cfg.max_note_chars:
+            raise ValueError("note_too_long")
+        item = self.review_queue.get(item_id)  # not_found before anything is written
+        if note:  # an analyst may type a name or an account number: keep values out of the record
+            token_for = self.vault.tokenizer(item.case_id) if item.case_id else None
+            note = self.pii_detector.mask(note, token_for).masked_text
+        # The decision row is the lasting record (who, what, when, append-only); the audit line
+        # below ties it to the policy version. If that write fails, the caller gets an error.
+        decided = self.review_queue.decide(item_id, decision, analyst, note)
+        record = GuardrailDecision(
+            layer="compliance.review",
+            decision=Decision.PASS,
+            reasoning_trace=f"analyst={analyst} item={item_id} decision={decision} held_by={decided.layer}",
+            policy_version=self.version,
+        )
+        request_id = self._audit("review_decision", [record], decided.case_id, analyst=analyst, item_id=item_id)
+        return {"request_id": request_id, "item": decided.to_dict(), "policy_version": self.version}
+
     def _recheck_report(self, case_id: str, report_text: str) -> tuple[str, int]:
         """Mask anything still readable in the report. This does not refuse the report: a wrong
         guess by the detector must not hold up a good one, so the count is reported instead."""
@@ -740,6 +843,9 @@ class Orchestrator:
     def handle_get_metrics(self) -> dict[str, Any]:
         """GET /metrics. Outcomes, per-layer decisions and timings, and LLM tokens and cost since this door started."""
         metrics = {"policy_version": self.version, **self.metrics.snapshot(), "llm": self.cost_tracker.totals()}
+        if self.policy.review_queue.enabled:
+            # From storage, so in PostgreSQL mode both doors and restarts are included.
+            metrics["review_queue"] = self.review_queue.stats()
         drift = self.drift.report() if self.drift else None
         if drift:
             metrics["drift"] = drift

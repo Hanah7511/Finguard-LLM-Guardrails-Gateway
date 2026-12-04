@@ -28,7 +28,7 @@
 | False legal claims refused | **17 of 18** |
 | Fictional sample alerts handled as expected | **12 of 12** |
 
-**Honest limits.** More than half of the attacks on the exam still get through, and held requests have no review queue yet. The attack check reads English only. The test sets are small, so each result is uncertain by several points. FinGuard runs on a laptop and in Docker. It is not deployed in production.
+**Honest limits.** More than half of the attacks on the exam still get through. Held requests now wait in a review queue, but there is no screen for it yet: analysts use the REST routes. The attack check reads English only. The test sets are small, so each result is uncertain by several points. FinGuard runs on a laptop and in Docker. It is not deployed in production.
 
 **Try it without an LLM key.** After [installing](#1-clone--install), `python scripts/fake_agent.py` runs the 12 sample alerts through the MCP tools, and `python -m pytest test` runs 355 tests. The first run downloads the models. Full numbers and how they were measured: [Metrics & Evaluation](#metrics--evaluation).
 
@@ -71,7 +71,7 @@ FinGuard sits between any LLM application and the outside world, enforcing a lay
 │   GET  /policy           │         finguard_pii_and_compliance_check│
 │   GET  /health           │         finguard_sanctions_screen()      │
 │   GET  /metrics          │         finguard_validate_grounding()    │
-│                          │         finguard_get_policy_info()       │
+│   GET  /review-queue     │         finguard_get_policy_info()       │
 │                          │         finguard_scan_documents()        │
 │                          │         finguard_finalize_check()        │
 └──────────────┬───────────┴──────────────────┬──────────────────────┘
@@ -157,6 +157,8 @@ Each door runs its own copy of the orchestrator: the same code, in separate memo
 | `handle_scan_documents()` | MCP Tool 7 | Looks for hidden instructions inside documents |
 | `handle_finalize_check()` | MCP Tool 8 | Before a report goes to a person: were all the required checks done for this case? If so, the report is approved, still with personal data hidden |
 | `handle_release()` | REST `/cases/{case_id}/release` only | Gives a named analyst the real values behind the tokens, for the exact report that was approved |
+| `handle_review_list()` | REST `GET /review-queue` only | Held requests waiting for a person, most serious first, with personal data masked. Named analysts only |
+| `handle_review_decide()` | REST `POST /review-queue/{item_id}/decide` only | A named analyst approves (the hold was not needed) or rejects (the hold was right). One answer per item |
 | `handle_get_metrics()` | REST `/metrics` | How many requests were allowed, blocked or held for a person, how long checks and whole requests take, and AI model time and cost |
 | `handle_get_metrics_prometheus()` | REST `/metrics/prometheus` | The same numbers in the format monitoring tools read (Prometheus) |
 
@@ -234,10 +236,12 @@ finguard-llm-guardrails-gateway/
 │   │       ├── v1.12.0_guardrail_policy.yaml
 │   │       ├── v1.13.0_guardrail_policy.yaml
 │   │       ├── v1.14.0_guardrail_policy.yaml
-│   │       ├── v1.15.0_guardrail_policy.yaml  # active
+│   │       ├── v1.15.0_guardrail_policy.yaml
+│   │       ├── v1.16.0_guardrail_policy.yaml  # active
 │   │       └── CHANGELOG.md
 │   ├── core/
 │   │   ├── orchestrator.py          # THE BRAIN — one handle_* per job
+│   │   ├── review_queue.py          # held requests and each analyst's decision (in memory; PostgreSQL in storage/)
 │   │   ├── guardrail_pipeline.py
 │   │   ├── case_tracker.py          # FinGuard's own record of each case, read by Tool 8
 │   │   ├── ownership.py             # OFAC 50% ownership rule
@@ -397,7 +401,7 @@ AGENT_KEY_COMPLIANCE=cmp-secret-...
 AGENT_KEY_SUMMARIZATION=sum-secret-...
 
 # Active policy version
-ACTIVE_POLICY_VERSION=1.15.0
+ACTIVE_POLICY_VERSION=1.16.0
 ```
 
 ### 3. Run FastAPI (standalone)
@@ -410,6 +414,7 @@ curl http://localhost:8000/health
 curl -H "X-API-Key: <your key>" http://localhost:8000/policy
 curl -H "X-API-Key: <your key>" http://localhost:8000/metrics   # counts since the door started
 curl -H "X-API-Key: <your key>" http://localhost:8000/metrics/prometheus   # the same, for Prometheus
+curl -H "X-API-Key: <your key>" -H "X-Analyst-Key: <analyst key>" http://localhost:8000/review-queue   # held requests
 ```
 
 ### 4. Run MCP server (for AI agents)
@@ -462,6 +467,7 @@ docker compose stop                # stops everything; data and models stay
 - `/docs` stays open. It shows the shape of requests, but no data.
 - An agent with a valid key can call a tool on any case.
 - Analysts use simple keys: no second approver, no expiry, and no limit on how many times a report can be released.
+- Approving a held request records the decision; it does not re-run the request. No time limit for review is enforced yet (`/metrics` shows how long the oldest item has waited).
 - Policies before v1.8.0 still return real values from Tool 8. Do not switch back to one.
 - Real values travel over plain HTTP until you add TLS, so they must stay on `127.0.0.1`.
 - The master key sits in `.env`: anyone with both that file and the database can read the values. A real deployment needs a secrets manager or key service.
@@ -493,7 +499,7 @@ Run with `python evals/run_evals.py`. Results are saved in `evals/results/latest
 | Masking speed, p50 / p95 | 280 / 454 ms | Rules only: 5 / 6 ms. Laptop CPU, varies a lot with load (earlier runs: 621 / 722 and 383 / 616 ms) |
 | Attack classifier speed, p50 / p95 | 15 / 22 ms | After MiniLM is loaded; it loads when a door starts (an earlier run: 34 / 40 ms) |
 
-**Read these with care.** The sets are small, so one case moves a score a lot: with 6 AML test attacks, 4 of 6 could mean a real rate anywhere from about 30% to 90%. The attack classifier reads English only. On FinGuard's normal sample alerts its highest score is just under the 0.50 cut-off, so new kinds of normal traffic may be held by mistake. A held request is stopped and recorded in the audit log, but there is no review queue for it yet. Not measured yet: false alarms on the real sanctions lists, confidence calibration, escalation rate and tool-call accuracy.
+**Read these with care.** The sets are small, so one case moves a score a lot: with 6 AML test attacks, 4 of 6 could mean a real rate anywhere from about 30% to 90%. The attack classifier reads English only. On FinGuard's normal sample alerts its highest score is just under the 0.50 cut-off, so new kinds of normal traffic may be held by mistake. A held request is stopped, recorded in the audit log and, from policy v1.16.0, waits in a review queue for a named analyst. Not measured yet: false alarms on the real sanctions lists, confidence calibration, escalation rate and tool-call accuracy.
 
 ### Attack classifier v2: scored on an exam it never saw (policy v1.14.0)
 
@@ -521,7 +527,7 @@ Limits:
 
 - More than half of the attacks still get through (25 of 47). Requests for help with financial crime are the weak spot: 19 of 30 missed.
 - With 47 attacks, 47% could be anywhere from about 34% to 61%. The gain was measured on the same questions, so it is real for this exam, but the exact rate is uncertain.
-- The new model is less sure of itself: most of its catches are held for a person, not blocked. That is safe, but it means more review work, and there is no review queue yet.
+- The new model is less sure of itself: most of its catches are held for a person, not blocked. That is safe, but it means more review work (from policy v1.16.0 these wait in the review queue).
 - Trade-off: deepset attacks stopped fell from 33 to 24 of 60. The settings were chosen for AML, and general injection got weaker.
 - One person wrote the exam. Another analyst's wording may score differently.
 - The exam has now been used. Further tuning needs a new one.
@@ -590,7 +596,7 @@ Two more checks (`evals/check_generalisation.py`):
 **In active development.** Part of the Financial Risk Intelligence Platform portfolio.
 
 - [x] Architecture + design (dual-door, 6 guardrail layers, 8 MCP tools)
-- [x] Versioned YAML policy engine (v1.0.0 – v1.14.0, v1.15.0 active)
+- [x] Versioned YAML policy engine (v1.0.0 – v1.15.0, v1.16.0 active)
 - [x] Guardrail modules for all 6 layers (input, tool-call, output, safety, privacy, compliance)
 - [x] Security model designed (5 properties) — implementation in progress
 - [x] `orchestrator.py` — single brain for both doors (one `handle_*` per job; risk score = higher of FinGuard and upstream engine score)
@@ -622,6 +628,8 @@ Two more checks (`evals/check_generalisation.py`):
 - [x] AI model prices in `data/llm_pricing.json`, with a `checked_on` date (empty until someone checks them against the provider's price page). A call to a model with no price is counted (`unpriced_calls`), and `cost_is_complete` turns false, so an unknown model never looks free
 - [x] Warnings in `/metrics` (policy v1.15.0): too many or too few requests held for a person, requests too slow, or an AI call with no price. No rate warnings before 50 requests. The limits are marked **provisional**: starting values, to be set again from real traffic once finintel runs. A warning is only seen when someone (or Prometheus) reads `/metrics`
 - [x] Drift check (policy v1.15.0): compares the attack checker's recent scores with a baseline, using the population stability index (PSI), and explains the result in plain words with what to do. The baseline is small (49 normal sentences from the practice set and sample alerts, never the exam), so it is a rough signal; `python scripts/build_drift_baseline.py` rebuilds it
+
+- [x] Review queue (policy v1.16.0): every request held for a person waits as an item, most serious first (a possible sanctions match is CRITICAL), with personal data masked. A named analyst approves or rejects it once over REST (`GET /review-queue`, `POST /review-queue/{item_id}/decide`); a second answer is refused. Not an MCP tool, so no agent can decide its own held request. Append-only in PostgreSQL; open items and decisions show in `/metrics`. The decisions are labels for retraining the attack classifier later
 
 **Planned next: monitoring and cost (not built yet)**
 

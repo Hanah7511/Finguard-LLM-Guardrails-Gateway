@@ -15,8 +15,11 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import PlainTextResponse
 
-from src.api.schemas import AssessRiskRequest, ChatRequest, ReleaseRequest, SanctionsScreenRequest, ValidateRequest
+from src.api.schemas import (
+    AssessRiskRequest, ChatRequest, ReleaseRequest, ReviewDecisionRequest, SanctionsScreenRequest, ValidateRequest,
+)
 from src.core.orchestrator import AccessDenied, Orchestrator, get_orchestrator
+from src.core.review_queue import ReviewError
 from src.llm.client import LLMUnavailableError
 from src.monitoring.metrics import PROMETHEUS_CONTENT_TYPE
 
@@ -140,6 +143,39 @@ def release(
         raise HTTPException(status_code=409, detail={"reason": answer["reason"], "missing": answer["missing"]})
     return answer
 
+
+
+@app.get("/review-queue", dependencies=APP_KEY)
+def review_queue(
+    response: Response,
+    x_analyst_key: Optional[str] = Header(default=None),
+    orch: Orchestrator = Depends(get_orchestrator),
+) -> dict[str, Any]:
+    """Held requests waiting for a person, most serious first. Named analysts only; not an MCP tool."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return orch.handle_review_list(x_analyst_key)
+    except AccessDenied as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.post("/review-queue/{item_id}/decide", dependencies=APP_KEY)
+def review_decide(
+    item_id: str,
+    req: ReviewDecisionRequest,
+    x_analyst_key: Optional[str] = Header(default=None),
+    orch: Orchestrator = Depends(get_orchestrator),
+) -> dict[str, Any]:
+    """Approve (the hold was not needed) or reject (the hold was right). One answer per item."""
+    try:
+        return orch.handle_review_decide(item_id, req.decision, req.note, x_analyst_key)
+    except AccessDenied as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ReviewError as exc:
+        code = str(exc)
+        raise HTTPException(status_code=404 if code == "not_found" else 409, detail=code) from exc
+    except ValueError as exc:  # note_too_long
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 @app.post("/sanctions-screen", dependencies=APP_KEY)
 def sanctions_screen(req: SanctionsScreenRequest, orch: Orchestrator = Depends(get_orchestrator)) -> dict[str, Any]:

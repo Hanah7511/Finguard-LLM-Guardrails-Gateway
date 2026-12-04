@@ -1,4 +1,4 @@
-"""The PostgreSQL versions of the vault, the case record and the audit log.
+"""The PostgreSQL versions of the vault, the case record, the audit log and the review queue.
 
 They behave exactly like the in-memory ones, but both doors share them and a restart loses
 nothing. The doors log in as a limited user that can only read and add rows. Any database
@@ -11,10 +11,12 @@ from typing import Any, Callable, Iterable, Optional
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 
 from src.config.settings import Settings
 from src.core.case_tracker import CaseRecord, steps_missing
 from src.core.pii_vault import BaseVault, same_value_key
+from src.core.review_queue import BaseReviewQueue, ReviewError, ReviewItem, check_decision, priority_rank, seconds_since
 from src.monitoring.decision_logger import DecisionLogger
 from src.storage.crypto import KEY_VERSION, VaultCipher
 
@@ -169,9 +171,90 @@ class PostgresDecisionLogger(DecisionLogger):
             )
 
 
+class PostgresReviewQueue(BaseReviewQueue):
+    """Items and decisions are two append-only tables; an item is open while it has no decision row."""
+
+    _SELECT = (
+        "SELECT i.item_id, i.event, i.case_id, i.layer, i.reason, i.priority, i.masked_text, i.held_at, "
+        "d.decision, d.analyst, d.note, d.decided_at "
+        "FROM review_items i LEFT JOIN review_decisions d ON d.item_id = i.item_id "
+    )
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @staticmethod
+    def _item(row: Any) -> ReviewItem:
+        return ReviewItem(
+            item_id=row.item_id, event=row.event, case_id=row.case_id, layer=row.layer, reason=row.reason,
+            priority=row.priority, masked_text=row.masked_text, held_at=row.held_at,
+            status=row.decision or "open", decided_by=row.analyst, decided_at=row.decided_at, note=row.note,
+        )
+
+    def add(self, item: ReviewItem) -> None:
+        with self._engine.begin() as db:
+            db.execute(
+                text(
+                    "INSERT INTO review_items (item_id, event, case_id, layer, reason, priority, priority_rank, masked_text) "
+                    "VALUES (:item_id, :event, :case_id, :layer, :reason, :priority, :rank, :masked_text) "
+                    "ON CONFLICT (item_id) DO NOTHING"
+                ),
+                {
+                    "item_id": item.item_id, "event": item.event, "case_id": item.case_id, "layer": item.layer,
+                    "reason": item.reason, "priority": item.priority, "rank": priority_rank(item.priority),
+                    "masked_text": item.masked_text,
+                },
+            )
+
+    def open_items(self, limit: int = 50) -> list[ReviewItem]:
+        with self._engine.connect() as db:
+            rows = db.execute(
+                text(self._SELECT + "WHERE d.item_id IS NULL ORDER BY i.priority_rank, i.held_at LIMIT :limit"),
+                {"limit": limit},
+            ).all()
+        return [self._item(r) for r in rows]
+
+    def get(self, item_id: str) -> ReviewItem:
+        with self._engine.connect() as db:
+            row = db.execute(text(self._SELECT + "WHERE i.item_id = :item_id"), {"item_id": item_id}).first()
+        if row is None:
+            raise ReviewError("not_found")
+        return self._item(row)
+
+    def decide(self, item_id: str, decision: str, analyst: str, note: Optional[str] = None) -> ReviewItem:
+        check_decision(decision)
+        self.get(item_id)  # not_found before trying to write
+        try:
+            with self._engine.begin() as db:
+                db.execute(
+                    text("INSERT INTO review_decisions (item_id, decision, analyst, note) VALUES (:item_id, :decision, :analyst, :note)"),
+                    {"item_id": item_id, "decision": decision, "analyst": analyst, "note": note},
+                )
+        except IntegrityError:  # the primary key: someone already decided this item
+            raise ReviewError("already_decided") from None
+        return self.get(item_id)
+
+    def stats(self) -> dict:
+        with self._engine.connect() as db:
+            row = db.execute(text(
+                "SELECT "
+                "count(*) FILTER (WHERE d.item_id IS NULL) AS open, "
+                "min(i.held_at) FILTER (WHERE d.item_id IS NULL) AS oldest, "
+                "count(*) FILTER (WHERE d.decision = 'approve') AS approved, "
+                "count(*) FILTER (WHERE d.decision = 'reject') AS rejected "
+                "FROM review_items i LEFT JOIN review_decisions d ON d.item_id = i.item_id"
+            )).one()
+        return {
+            "open": row.open,
+            "oldest_open_seconds": round(seconds_since(row.oldest)) if row.oldest else None,
+            "approved": row.approved,
+            "rejected": row.rejected,
+        }
+
+
 def build_postgres_storage(
     settings: Settings, entity_types: Iterable[str], scrubber: Optional[Callable[[str], str]] = None
-) -> tuple[PostgresVault, PostgresCaseTracker, PostgresDecisionLogger]:
+) -> tuple[PostgresVault, PostgresCaseTracker, PostgresDecisionLogger, PostgresReviewQueue]:
     """Refuses to start without the database, its tables or the key: never falls back to memory."""
     if not settings.database_url:
         raise RuntimeError("STORAGE_BACKEND=postgres needs DATABASE_URL")
@@ -181,10 +264,15 @@ def build_postgres_storage(
     engine = create_storage_engine(settings.database_url.get_secret_value())
     try:
         with engine.connect() as db:
-            db.execute(text("SELECT 1 FROM pii_vault, case_events, audit_log LIMIT 0"))
+            db.execute(text("SELECT 1 FROM pii_vault, case_events, audit_log, review_items, review_decisions LIMIT 0"))
     except Exception as exc:
         # The type only: a connection error can quote the address, which holds the password.
         raise RuntimeError(
             f"Cannot use the database ({type(exc).__name__}). Is it running, and has the migrate step finished?"
         ) from None
-    return PostgresVault(engine, cipher, entity_types), PostgresCaseTracker(engine), PostgresDecisionLogger(engine, scrubber)
+    return (
+        PostgresVault(engine, cipher, entity_types),
+        PostgresCaseTracker(engine),
+        PostgresDecisionLogger(engine, scrubber),
+        PostgresReviewQueue(engine),
+    )

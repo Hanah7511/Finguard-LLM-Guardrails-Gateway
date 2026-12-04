@@ -225,6 +225,18 @@ class AnalystReleasePolicy(StrictModel):
     allowed_analysts: list[str] = Field(default_factory=list)  # each has its own ANALYST_KEY_<NAME>
 
 
+class ReviewQueuePolicy(StrictModel):
+    # Requests held for a person become items an analyst approves or rejects. Off before v1.16.0.
+    enabled: bool = False
+    allowed_analysts: list[str] = Field(default_factory=list)  # each has its own ANALYST_KEY_<NAME>
+    # The analyst cannot judge a held request without reading it. Personal data is masked first.
+    store_masked_text: bool = True
+    # Which held items come first. A layer not listed gets default_priority.
+    priority_by_layer: dict[str, Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]] = Field(default_factory=dict)
+    default_priority: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] = "MEDIUM"
+    max_note_chars: int = Field(default=500, ge=0, le=5000)
+    max_items_listed: int = Field(default=50, ge=1, le=500)
+
 class AccessControlPolicy(StrictModel):
     # Who may call FinGuard, and what a case id may look like. All off before v1.7.0.
     require_app_key: bool = False  # the REST door needs X-API-Key on everything except /health
@@ -292,6 +304,7 @@ class GuardrailPolicy(StrictModel):
     access_control: AccessControlPolicy = Field(default_factory=AccessControlPolicy)
     analyst_release: AnalystReleasePolicy = Field(default_factory=AnalystReleasePolicy)
     operations: OperationsPolicy = Field(default_factory=OperationsPolicy)
+    review_queue: ReviewQueuePolicy = Field(default_factory=ReviewQueuePolicy)
 
     @model_validator(mode="after")
     def _finalize_needs_keys_and_tokens(self) -> "GuardrailPolicy":
@@ -318,6 +331,12 @@ class GuardrailPolicy(StrictModel):
             raise ValueError("analyst_release needs finalize_check and at least one allowed analyst")
         if not final.return_real_values and not (release.enabled and final.recheck_report):
             raise ValueError("return_real_values: false needs analyst_release and recheck_report")
+        return self
+
+    @model_validator(mode="after")
+    def _review_queue_needs_analysts(self) -> "GuardrailPolicy":
+        if self.review_queue.enabled and not self.review_queue.allowed_analysts:
+            raise ValueError("review_queue needs at least one allowed analyst")
         return self
 
     @model_validator(mode="after")

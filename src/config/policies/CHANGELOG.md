@@ -3,6 +3,17 @@
 Every policy change gets a new versioned file, an entry here and a git commit.
 Old versions stay in place: reports record the version they were validated under.
 
+## 1.16.0 — 2026-12-02
+Approved by: compliance-team
+
+- Added `review_queue`: every request held for a person becomes an item that a named analyst approves
+  (the hold was not needed) or rejects (the hold was right), once. A second answer is refused.
+- Items are listed most serious first (a possible sanctions match is CRITICAL), then oldest first.
+  The text is stored with personal data already replaced by tokens.
+- Nothing is edited or deleted: the decision is a second record, and both are append-only in PostgreSQL.
+- Approving records the decision only; it does not re-run the request.
+- The priorities are starting values, to be set again once real traffic shows what analysts see.
+
 ## 1.15.0 — 2026-11-23
 Approved by: compliance-team
 
