@@ -126,6 +126,7 @@ class GuardrailPipeline:
             outcome.status, outcome.message = "BLOCKED", HALLUCINATION_MESSAGE
             outcome.blocked_by = result.decisions[-1].layer
         else:
-            # Escalated answers are withheld from the end user 
+            # Escalated answers are withheld from the end user. From policy v1.16.0 the question,
+            # masked, waits in the review queue for an analyst; the withheld answer is not kept.
             outcome.status, outcome.message = "ESCALATED", ESCALATION_MESSAGE
         return outcome

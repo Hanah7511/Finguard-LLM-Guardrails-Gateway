@@ -595,7 +595,7 @@ Two more checks (`evals/check_generalisation.py`):
 
 ## Status
 
-**In active development.** Part of the Financial Risk Intelligence Platform portfolio.
+**Core complete.** From here, FinGuard gets fixes and what finintel needs, not new features. Part of the Financial Risk Intelligence Platform portfolio.
 
 - [x] Architecture + design (dual-door, 6 guardrail layers, 8 MCP tools)
 - [x] Versioned YAML policy engine (v1.0.0 – v1.15.0, v1.16.0 active)
@@ -633,24 +633,26 @@ Two more checks (`evals/check_generalisation.py`):
 
 - [x] Review queue (policy v1.16.0): every request held for a person waits as an item, most serious first (a possible sanctions match is CRITICAL), with personal data masked. A named analyst approves or rejects it once over REST (`GET /review-queue`, `POST /review-queue/{item_id}/decide`); a second answer is refused. Not an MCP tool, so no agent can decide its own held request. Append-only in PostgreSQL; open items and decisions show in `/metrics`. The decisions are labels for retraining the attack classifier later
 
-**Planned next: monitoring and cost (not built yet)**
-
-- [ ] A warning when AI spending nears the daily limit (with the daily limit below)
-- [ ] A daily spending limit for the AI model. Once it is reached, `/chat` sends questions to a person instead
-- [ ] A limit on how long AI answers can be, and reuse of an approved answer when the same question (with personal data hidden) is asked again
-- [ ] When FinGuard uses its PostgreSQL database, `/metrics` counts from the audit log, so the numbers include both doors and survive a restart
-- Later, with finintel: following one case through all the agents, and cost per agent and per case. Sending easy questions to a cheaper AI model waits until answer quality can be measured with a real AI model.
-
-**Planned extras (after the core):**
-
-- [ ] Tool 9 KYC/CDD check (records whether identifiers were verified, beneficial owners, company age)
 - [x] OFAC 50% ownership rule (caller sends owners and %; sanctioned shares are added up; threshold per jurisdiction in YAML)
-- [ ] PEP screening (result `edd_required`, not a block; real PEP data stays local, fictional test list committed)
 - [x] Unverified identifiers can't clear an exact name match (stops a faked date of birth clearing a real hit)
-- [ ] SAR fact grounding against case evidence
-- [ ] Sanctions transliteration / phonetic matching
-- [ ] One policy file per jurisdiction (UAE, UK, EU)
-- [ ] `docs/SECURITY.md` (OWASP LLM Top 10 mapping)
+- [x] [SECURITY.md](SECURITY.md): OWASP Top 10 for LLM Applications mapping, with what is not covered
+
+**Later (not being built now)**
+
+With finintel, once its agents call FinGuard:
+
+- [ ] Check report claims against the case's own evidence, not only against the law
+- [ ] Follow one case through all the agents, with cost per agent and per case
+- [ ] Check chains of agents handing work to each other, not only each agent alone
+- [ ] Attack classifier v3, trained with review-queue decisions and scored on a new exam
+
+Only if a real need appears:
+
+- [ ] A daily AI spending limit (with a warning before it), a cap on answer length, and a rate limit per caller
+- [ ] `/metrics` counts from the PostgreSQL audit log, so they survive a restart (the audit log already keeps every decision)
+- [ ] Tool 9 KYC/CDD check, and PEP screening (result `edd_required`, not a block)
+- [ ] Phonetic matching for sanctions names, and one policy file per jurisdiction (UAE, UK, EU)
+- [ ] AI models pinned to a fixed revision and checked by hash
 
 ---
 
